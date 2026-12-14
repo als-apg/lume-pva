@@ -217,6 +217,52 @@ def test_control_pvs_create_pva_sharedpvs_when_pva_enabled() -> None:
     assert "RESET" not in runner.pvdb
 
 
+def test_no_pva_server_is_created_without_pva_in_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CA-only configuration opens no PVA server, and so no PVA socket."""
+    import p4p.server
+
+    def no_server(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a PVA server was created for a CA-only configuration")
+
+    monkeypatch.setattr(p4p.server, "Server", no_server)
+    monkeypatch.setenv("EPICS_CA_MAX_ARRAY_BYTES", "80000000")
+    empty = StubModel({})
+    config = Runner.generate_config(empty)
+    config.update(protocol=["ca"], control_pvs=False)
+
+    runner = Runner(model=empty, config=config)
+
+    assert runner.server is None
+    assert runner.providers == {}
+    assert runner.pvs == {}
+
+
+def test_the_pva_server_is_created_with_pva_in_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import p4p.server
+
+    created: list[dict[str, object]] = []
+    served = object()
+
+    def record(*args: object, **kwargs: object) -> object:
+        created.append(kwargs)
+        return served
+
+    monkeypatch.setattr(p4p.server, "Server", record)
+    monkeypatch.setenv("EPICS_CA_MAX_ARRAY_BYTES", "80000000")
+    empty = StubModel({})
+    config = Runner.generate_config(empty)
+    config.update(protocol=["pva"], control_pvs=False)
+
+    runner = Runner(model=empty, config=config)
+
+    assert runner.server is served
+    assert created == [{"providers": [runner.providers]}]
+
+
 # --------------------------------------------------------------------------
 # queue items carry jobs
 # --------------------------------------------------------------------------

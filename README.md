@@ -228,6 +228,10 @@ anything not listed here is an implementation detail.
   where the installed `lume-base` has it (0.6 and later). It reaches PVA as
   `display.description`; an empty string means no description. The model's
   variable is never modified.
+* `config["protocol"]`: optional, `["ca", "pva"]` by default. A transport that
+  is not listed is not started: without `"pva"` the runner creates no PVA
+  server, opens no PVA port or search socket, and `runner.server` is `None`.
+  The model info PV is PVA only, so it is not served then.
 * `config["tick_interval_s"]`: optional. Absent or `None` means no periodic
   passes. Otherwise it must be an `int` or `float` (not a `bool`), finite and
   greater than zero, in seconds.

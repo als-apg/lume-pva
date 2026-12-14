@@ -510,6 +510,8 @@ class Runner:
         # the reason the CA driver is called back with. Empty when control PVs
         # are suppressed.
         self.reset_control_pv = ""
+        #: The PVA server, or ``None`` when ``protocol`` does not include "pva".
+        self.server: p4p.server.Server | None = None
         self.ca_server: pcaspy.SimpleServer | None = None
         self.ca_driver: pcaspy.Driver | None = None
 
@@ -625,8 +627,10 @@ class Runner:
         if self.supports_ca:
             self._merge_pvdb(self._extend_pvdb())
 
-        # Start the server
-        self.server = p4p.server.Server(providers=[self.providers])
+        # Start the PVA server, and only when the configuration serves PVA: a
+        # server with nothing to provide still opens its TCP port and its UDP
+        # search socket.
+        self.server = p4p.server.Server(providers=[self.providers]) if self.supports_pva else None
 
         # Start the CA server under the shared async context
         if len(self.pvdb.keys()) > 0:
