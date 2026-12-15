@@ -325,11 +325,12 @@ def test_control_limits_and_units_metadata(
         "size",
     ),
     [
-        (NDVariable(name="n", shape=(2, 3)), np.zeros((2, 3)), [2, 3]),
-        (NDVariable(name="n", shape=(2, 2, 3)), np.zeros((2, 2, 3)), [2, 2, 3]),
+        (NDVariable(name="n", shape=(5,)), np.zeros((5,)), [5]),
+        (NDVariable(name="n", shape=(2, 3)), np.zeros((2, 3)), [3, 2]),
+        (NDVariable(name="n", shape=(2, 3, 4)), np.zeros((2, 3, 4)), [4, 3, 2]),
         *_torch_cases(
             lambda: [
-                (TorchNDVariable(name="n", shape=(2, 3)), torch.zeros((2, 3)), [2, 3]),
+                (TorchNDVariable(name="n", shape=(2, 3)), torch.zeros((2, 3)), [3, 2]),
                 (
                     TorchNDVariable(name="n", shape=(2,)),
                     torch.zeros((2,)),
@@ -342,14 +343,66 @@ def test_control_limits_and_units_metadata(
     ],
 )
 def test_dimension_size_metadata(variable, value, size):
+    """``dimension[0]`` is the fastest-varying axis, as NTNDArray specifies.
+
+    The value array is the C-order flattening of the numpy array, whose last
+    axis varies fastest, so the dimensions are the shape in reverse: a
+    (rows, cols) image is published as [cols, rows], width first.
+    """
     handler = find_variable_handler(type(variable))
     assert handler is not None
     type_ = handler.create_type(variable)
     packed = handler.pack_value(variable, type_, value)
 
     assert [d["size"] for d in packed["dimension"]] == size
+    assert [d["fullSize"] for d in packed["dimension"]] == size
     assert packed["compressedSize"] == value.nbytes
     assert packed["uncompressedSize"] == value.nbytes
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.uint8, np.uint16, np.int32], ids=str)
+@pytest.mark.parametrize("shape", [(5,), (2, 3), (2, 3, 4)], ids=str)
+def test_packed_array_is_unwrapped_by_the_standard_client_in_numpy_shape(
+    shape: tuple[int, ...], dtype: type[np.generic]
+) -> None:
+    """What the handler packs, p4p's own NTNDArray unwrap restores unchanged.
+
+    p4p reads ``dimension`` as the NTNDArray specification writes it, fastest
+    axis first, so it is the reference for what a standard client sees. No
+    axis here has the length of another, so a transposed result cannot pass
+    for the original. The handler's own unpack must stay the inverse of its
+    pack as well.
+    """
+    variable = NDVariable(name="arr", shape=shape, dtype=np.dtype(dtype))
+    value = np.arange(int(np.prod(shape)), dtype=dtype).reshape(shape)
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+
+    packed = handler.pack_value(variable, handler.create_type(variable), value)
+
+    unwrapped = NTNDArray.unwrap(packed)
+    assert unwrapped.shape == shape
+    assert unwrapped.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(np.asarray(unwrapped), value)
+
+    unpacked = handler.unpack_value(variable, packed)
+    assert unpacked.shape == shape
+    np.testing.assert_array_equal(unpacked, value)
+
+
+@pytest.mark.parametrize("shape", [(5,), (2, 3), (2, 4, 3)], ids=str)
+def test_packed_array_matches_the_standard_wrap(shape: tuple[int, ...]) -> None:
+    """The handler's value and dimensions are those p4p's own wrap produces."""
+    variable = NDVariable(name="arr", shape=shape, dtype=np.dtype(np.int16))
+    value = np.arange(int(np.prod(shape)), dtype=np.int16).reshape(shape)
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+
+    packed = handler.pack_value(variable, handler.create_type(variable), value)
+    reference = NTNDArray().wrap(value)
+
+    np.testing.assert_array_equal(packed["value"], reference["value"])
+    assert [d["size"] for d in packed["dimension"]] == [d["size"] for d in reference["dimension"]]
 
 
 @pytest.mark.parametrize(
@@ -852,6 +905,61 @@ def test_ca_pvspec_publishes_no_alarm_thresholds(variable: Variable) -> None:
 
     assert {"lolo", "hihi", "low", "high"}.isdisjoint(spec)
     assert (spec["lolim"], spec["hilim"]) == variable.value_range
+
+
+@pytest.mark.parametrize(
+    ("dtype", "ca_type"),
+    [
+        # pcaspy's names: char is DBR_CHAR, short DBR_SHORT, int DBR_LONG and
+        # float DBR_DOUBLE.
+        (np.uint8, "char"),
+        (np.int8, "char"),
+        (np.int16, "short"),
+        # Channel Access has no unsigned 16-bit type. An unsigned 16-bit field
+        # of an IOC record is presented as DBR_LONG, which holds every value.
+        (np.uint16, "int"),
+        (np.int32, "int"),
+        # Likewise an unsigned 32-bit field is presented as DBR_DOUBLE: a
+        # DBR_LONG cannot hold a value above 2**31 - 1.
+        (np.uint32, "float"),
+        # The server offers no single-precision type; a double holds every
+        # float32 exactly.
+        (np.float32, "float"),
+        (np.float64, "float"),
+    ],
+    ids=str,
+)
+def test_nd_ca_pvspec_type_follows_dtype(dtype: type[np.generic], ca_type: str) -> None:
+    variable = NDVariable(name="arr", shape=(2, 3), dtype=np.dtype(dtype))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+
+    assert handler.ca_pvspec(variable) == {"count": 6, "type": ca_type}
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "expected"),
+    [
+        pytest.param(np.uint8, [0, 1, 255], [0, 1, 255], id="uint8"),
+        # DBR_CHAR is an unsigned byte on the wire: a signed byte travels as
+        # its bit pattern, which a client casts back to int8 without loss.
+        pytest.param(np.int8, [-128, -1, 127], [128, 255, 127], id="int8"),
+        pytest.param(np.int16, [-32768, 0, 32767], [-32768, 0, 32767], id="int16"),
+        pytest.param(np.uint16, [0, 32768, 65535], [0, 32768, 65535], id="uint16"),
+        pytest.param(np.int32, [-(2**31), 0, 2**31 - 1], [-(2**31), 0, 2**31 - 1], id="int32"),
+        pytest.param(np.uint32, [0, 2**31, 2**32 - 1], [0, 2**31, 2**32 - 1], id="uint32"),
+    ],
+)
+def test_nd_value_to_native_keeps_every_integer(
+    dtype: type[np.generic], values: list[int], expected: list[int]
+) -> None:
+    variable = NDVariable(name="arr", shape=(3,), dtype=np.dtype(dtype))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+
+    native = handler.value_to_native(variable, np.array(values, dtype=dtype))
+
+    assert native == expected
 
 
 @pytest.mark.parametrize(

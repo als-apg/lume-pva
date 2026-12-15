@@ -81,6 +81,34 @@ _NUMPY_TYPECODES = {
     np.dtypes.StringDType(): "stringValue",
 }
 
+# NTNDArray typecode -> the pcaspy type an array of it is served as over
+# Channel Access. pcaspy offers four numeric types: "char" (DBR_CHAR, an
+# unsigned byte), "short" (DBR_SHORT), "int" (DBR_LONG) and "float"
+# (DBR_DOUBLE). An element type is served as its own CA type where pcaspy has
+# it, and otherwise as the narrowest one that holds every value:
+#
+# * Channel Access has no unsigned 16- or 32-bit type. An IOC presents a field
+#   of those types as DBR_LONG and DBR_DOUBLE respectively, and so does this
+#   table. DBR_SHORT would turn 32768..65535 negative, and DBR_LONG cannot hold
+#   an unsigned 32-bit value above 2**31 - 1.
+# * A signed byte is served as DBR_CHAR, as an IOC serves one: the bits are
+#   kept, and a client reads -1 as 255 until it casts back to int8.
+# * pcaspy has no single-precision type, so float32 is served as DBR_DOUBLE,
+#   which holds every float32 exactly.
+#
+# Typecodes not listed (booleans, 64-bit integers) keep the "int" they were
+# always served as.
+_CA_TYPES = {
+    "ubyteValue": "char",
+    "byteValue": "char",
+    "shortValue": "short",
+    "ushortValue": "int",
+    "intValue": "int",
+    "uintValue": "float",
+    "floatValue": "float",
+    "doubleValue": "float",
+}
+
 
 VariableT = TypeVar("VariableT", bound=Variable)
 
@@ -474,6 +502,11 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
         v["compressedSize"] = value.nbytes
         v["uncompressedSize"] = value.nbytes
 
+        # NTNDArray lists the dimensions fastest-varying first: dimension[0]
+        # is the width of an image. The value above is the C-order flattening,
+        # in which the *last* numpy axis varies fastest, so the dimensions are
+        # the shape in reverse. Listed in shape order, a standard client
+        # rebuilds a (rows, cols) array as (cols, rows).
         v["dimension"] = [
             {
                 "size": dim,
@@ -482,7 +515,7 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
                 "reverse": False,
                 "offset": 0,
             }
-            for dim in variable.shape
+            for dim in reversed(variable.shape)
         ]
 
         return v
@@ -524,7 +557,13 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
     def value_to_native(
         self, variable: NDVariable | TorchNDVariable, value: ndarray | torch.Tensor
     ) -> list:
-        return value.flatten().tolist()
+        native = value.flatten().tolist()
+        ca_type = _CA_TYPES.get(self._typecode(variable))
+        if ca_type == "char":
+            # A CA char is an unsigned byte, so a signed one is handed over as
+            # its bit pattern; a client casts it back to int8 without loss.
+            return [v & 0xFF for v in native]
+        return native
 
     def native_to_value(
         self, variable: NDVariable | TorchNDVariable, value: list
@@ -537,13 +576,13 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
             raise NotImplementedError()
 
     def ca_pvspec(self, variable: NDVariable | TorchNDVariable) -> dict:
-        spec = {"count": reduce(operator.mul, variable.shape), "type": "int"}
         tc = self._typecode(variable)
-        if tc in ["floatValue", "doubleValue"]:
-            spec["type"] = "float"
-        elif tc in ["stringValue"]:
+        if tc in ["stringValue"]:
             raise TypeError(f"Invalid type code {variable.dtype}. Cannot support string arrays.")
-        return spec
+        return {
+            "count": reduce(operator.mul, variable.shape),
+            "type": _CA_TYPES.get(tc, "int"),
+        }
 
 
 if TORCH_AVAILABLE:

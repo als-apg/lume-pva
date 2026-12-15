@@ -281,7 +281,7 @@ before the pass's jobs run, so `_cycle_output_names` and `_post_outputs` can
 read it. A subclass running with `update_rate` of zero may equally treat
 "input values present" as the mark of a write pass.
 
-**Intended wire changes.** Three differences a client can observe are
+**Intended wire changes.** Five differences a client can observe are
 deliberate:
 
 1. An `IntVariable` is served on PVA as an NTScalar `"i"` (int32, the width of
@@ -290,6 +290,18 @@ deliberate:
 3. When building a pass's outputs fails, nothing from that pass is published on
    either transport. Previously a CA conversion error could leave part of the
    pass published.
+4. The `dimension` field of an NTNDArray lists the axes fastest-varying
+   first, as the NTNDArray specification has it: a `(rows, cols)` array is
+   published as `[cols, rows]`. Previously they were listed in shape order, so
+   a standard client rebuilt the array transposed in shape, `(cols, rows)`.
+   The `value` field is unchanged. **This changes what a client sees for every
+   existing array of more than one axis, float waveforms included:** a client
+   that reshaped by `dimension` in shape order to compensate must stop doing
+   so. One-axis arrays are unaffected.
+5. An array is served on CA in the type of its elements instead of always as
+   `DBR_LONG` (integers) or `DBR_DOUBLE` (floats); see
+   [`NDVariable`](#ndvariable) for the table. A `uint32` array was previously
+   served as `DBR_LONG`, which misreported every value above 2³¹ − 1.
 
 ## Relationship to lume-pva
 
@@ -338,6 +350,8 @@ distribution retires once the upstream ones are merged and released.
 | Raise the `p4p` floor to `>=4.2.2` | The `pva` extra accepted any `p4p`, but 4.2.2 is the only release on which the runner's use of `form=True` has been verified, and it is the version OSPREY deployments lock. An unbounded requirement lets a resolver pick an older release that was never tested against the runner. |
 | Add a CI leg that runs the suite on `lume-base==0.5.0` | `lume-base` is an unpinned core dependency, so every other leg tests whatever release is newest that day, and a use of API an older release lacks passes CI and fails for a consumer whose environment is locked. Pinning 0.5.0 in the leg rather than in the metadata proves the oldest supported release still works while leaving consumers free to move. |
 | Force a Channel Access monitor event per post (`_ca_forced_names`) | pcaspy marks a PV for a monitor event only when its value or alarm changed, so a reading posted again at the same value never reaches a Channel Access monitor, although the same post is delivered on PVAccess. A consumer that counts posts — one sample per shot, a staleness watchdog on a steady reading — sees a constant value as silence. A subclass names the variables whose every post is an event; the default names none, so nothing changes for a runner that does not opt in. |
+| Write the NTNDArray `dimension` field fastest-varying axis first | The dimensions were written in numpy shape order while the value is flattened in C order, so a standard NTNDArray client rebuilt a `(rows, cols)` array as `(cols, rows)`. The specification, and p4p's own wrap and unwrap, list the fastest-varying axis first. |
+| Serve an array on CA in the type of its elements | Every integer array was served as `DBR_LONG` and every float array as `DBR_DOUBLE`, so an 8-bit image cost four bytes per pixel on the wire and a `uint32` value above 2³¹ − 1 was misreported. Each element type now maps to its own CA type where pcaspy has one, and to the type an IOC presents for it where CA has none. |
 | Let a subclass narrow the rollback snapshot (`_cycle_snapshot_names`) | Every model pass began by reading the whole settable state, so that a failed pass could be rolled back. On a model with tens of thousands of inputs that read dominates a client write, and a burst of writes holds the run loop for seconds. A subclass that knows its model is restored by the written variables alone names only those; the default still names every settable variable. |
 
 ### Fork-local changes
@@ -384,8 +398,31 @@ outside the range.
 
 Represented as **NTNDArray** with data representation matching the numpy shape and dtype.
 
+The `value` field is the array flattened in C order, and `dimension` lists the
+axes fastest-varying first, which is the numpy shape in reverse: a
+`(rows, cols)` image has `dimension[0].size == cols`. A standard NTNDArray
+client, p4p's among them, returns the array in the shape the model holds.
+
 Supported metadata:
 * `timestamp`
+
+On CA an array is a one-dimensional waveform of `count` elements (CA carries
+no shape), in the native type of its elements where the CA server has one:
+
+| dtype | CA type | Note |
+| --- | --- | --- |
+| `uint8` | `DBR_CHAR` | |
+| `int8` | `DBR_CHAR` | A CA char is an unsigned byte. The bits are kept: a client reads `-1` as `255` until it casts back to `int8`. |
+| `int16` | `DBR_SHORT` | |
+| `uint16` | `DBR_LONG` | CA has no unsigned 16-bit type. An IOC presents an unsigned 16-bit field as `DBR_LONG`; `DBR_SHORT` would turn 32768..65535 negative. |
+| `int32` | `DBR_LONG` | |
+| `uint32` | `DBR_DOUBLE` | `DBR_LONG` cannot hold a value above 2³¹ − 1. An IOC presents an unsigned 32-bit field as `DBR_DOUBLE`, which holds every value exactly. |
+| `float32` | `DBR_DOUBLE` | pcaspy offers no single-precision type; a double holds every `float32` exactly. |
+| `float64` | `DBR_DOUBLE` | |
+
+Boolean and 64-bit integer arrays are served as `DBR_LONG`, as before; a
+64-bit value outside the 32-bit range does not survive that. String arrays are
+not served on CA.
 
 ### `TorchScalarVariable`
 
