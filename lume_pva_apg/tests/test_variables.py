@@ -13,6 +13,7 @@ extra.
 
 from __future__ import annotations
 
+import tracemalloc
 from collections.abc import Callable
 from typing import Any
 
@@ -702,12 +703,6 @@ def test_alarm_metadata_from_value_range(
     [
         (ScalarVariable(name="s"), np.float64(2.5), 2.5, float),
         (IntVariable(name="i"), 2.5, 2, int),
-        (
-            NDVariable(name="n", shape=(2, 3)),
-            np.arange(6, dtype=np.float64).reshape(2, 3),
-            [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
-            list,
-        ),
     ],
 )
 def test_value_to_native(
@@ -878,7 +873,12 @@ def test_ca_pvspec(
     handler = find_variable_handler(type(variable))
     assert handler is not None
 
-    assert handler.ca_pvspec(variable) == expected_spec
+    spec = handler.ca_pvspec(variable)
+    # An array's spec also carries its initial value, an array itself, which
+    # test_nd_ca_pvspec_initial_value_is_a_typed_buffer_of_zeros covers.
+    spec.pop("value", None)
+
+    assert spec == expected_spec
 
 
 @pytest.mark.parametrize(
@@ -934,32 +934,211 @@ def test_nd_ca_pvspec_type_follows_dtype(dtype: type[np.generic], ca_type: str) 
     handler = find_variable_handler(NDVariable)
     assert handler is not None
 
-    assert handler.ca_pvspec(variable) == {"count": 6, "type": ca_type}
+    spec = handler.ca_pvspec(variable)
+
+    assert (spec["count"], spec["type"]) == (6, ca_type)
+
+
+# Element type -> the numpy type its array is handed to the CA server in. The
+# server takes the wire type from the array it is given, not from the PV's
+# declared type, so this is the table of `ca_pvspec` restated in numpy types:
+# char, short, int (DBR_LONG) and float (DBR_DOUBLE).
+_CA_NATIVE_DTYPES = [
+    (np.uint8, np.uint8),
+    (np.int8, np.uint8),
+    (np.int16, np.int16),
+    (np.uint16, np.int32),
+    (np.int32, np.int32),
+    (np.uint32, np.float64),
+    (np.float32, np.float64),
+    (np.float64, np.float64),
+    # Not in the table: served as DBR_LONG, as they always were.
+    (np.bool, np.int32),
+    (np.int64, np.int32),
+    (np.uint64, np.int32),
+]
+
+_ND_SHAPES = [(6,), (2, 3), (1, 2, 3)]
+
+
+def _extremes(dtype: np.dtype, shape: tuple[int, ...]) -> np.ndarray:
+    """An array of `shape` holding the extremes of `dtype` that a CA type can carry."""
+    if dtype.kind == "f":
+        flat = [1.5, -2.25, 3.0, 0.0, 1e-3, -1e3]
+    elif dtype.kind == "b":
+        flat = [True, False, True, True, False, False]
+    else:
+        info = np.iinfo(dtype)
+        # A 64-bit integer is served as a 32-bit one, so only that range is held.
+        low, high = max(info.min, -(2**31)), min(info.max, 2**31 - 1)
+        flat = [low, 1, 2, 3, high // 2 + 1, high]
+    return np.array(flat, dtype=dtype).reshape(shape)
+
+
+@pytest.mark.parametrize("shape", _ND_SHAPES, ids=str)
+@pytest.mark.parametrize(
+    ("dtype", "native_dtype"),
+    _CA_NATIVE_DTYPES,
+    ids=[np.dtype(d).name for d, _ in _CA_NATIVE_DTYPES],
+)
+def test_nd_value_to_native_is_a_flat_array_of_the_ca_type(
+    dtype: type[np.generic], native_dtype: type[np.generic], shape: tuple[int, ...]
+) -> None:
+    """The CA server is handed one typed buffer, never a Python object per element.
+
+    A list of Python numbers costs an object per element, some 36 bytes for
+    each 16-bit pixel of an image, and the server keeps the list it is given.
+    """
+    variable = NDVariable(name="arr", shape=shape, dtype=np.dtype(dtype))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = _extremes(np.dtype(dtype), shape)
+
+    native = handler.value_to_native(variable, value)
+
+    assert isinstance(native, np.ndarray)
+    assert native.dtype == np.dtype(native_dtype)
+    assert native.shape == (value.size,)
+    assert native.flags.c_contiguous
+
+
+@pytest.mark.parametrize("shape", _ND_SHAPES, ids=str)
+@pytest.mark.parametrize(
+    ("dtype", "native_dtype"),
+    _CA_NATIVE_DTYPES,
+    ids=[np.dtype(d).name for d, _ in _CA_NATIVE_DTYPES],
+)
+def test_nd_value_to_native_keeps_every_value(
+    dtype: type[np.generic], native_dtype: type[np.generic], shape: tuple[int, ...]
+) -> None:
+    """Every element survives, across the range of its type, in C order.
+
+    The one exception is a signed byte: DBR_CHAR is an unsigned byte on the
+    wire, so it travels as its bit pattern, which a client casts back to int8
+    without loss.
+    """
+    variable = NDVariable(name="arr", shape=shape, dtype=np.dtype(dtype))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = _extremes(np.dtype(dtype), shape)
+
+    native = handler.value_to_native(variable, value)
+
+    if dtype is np.int8:
+        assert native.tolist() == [128, 1, 2, 3, 64, 127]
+        native = native.view(np.int8)
+    assert native.tolist() == value.flatten().tolist()
 
 
 @pytest.mark.parametrize(
-    ("dtype", "values", "expected"),
-    [
-        pytest.param(np.uint8, [0, 1, 255], [0, 1, 255], id="uint8"),
-        # DBR_CHAR is an unsigned byte on the wire: a signed byte travels as
-        # its bit pattern, which a client casts back to int8 without loss.
-        pytest.param(np.int8, [-128, -1, 127], [128, 255, 127], id="int8"),
-        pytest.param(np.int16, [-32768, 0, 32767], [-32768, 0, 32767], id="int16"),
-        pytest.param(np.uint16, [0, 32768, 65535], [0, 32768, 65535], id="uint16"),
-        pytest.param(np.int32, [-(2**31), 0, 2**31 - 1], [-(2**31), 0, 2**31 - 1], id="int32"),
-        pytest.param(np.uint32, [0, 2**31, 2**32 - 1], [0, 2**31, 2**32 - 1], id="uint32"),
-    ],
+    ("dtype", "native_dtype"),
+    _CA_NATIVE_DTYPES,
+    ids=[np.dtype(d).name for d, _ in _CA_NATIVE_DTYPES],
 )
-def test_nd_value_to_native_keeps_every_integer(
-    dtype: type[np.generic], values: list[int], expected: list[int]
+def test_nd_ca_pvspec_initial_value_is_a_typed_buffer_of_zeros(
+    dtype: type[np.generic], native_dtype: type[np.generic]
 ) -> None:
-    variable = NDVariable(name="arr", shape=(3,), dtype=np.dtype(dtype))
+    """The CA server builds a Python list of ``count`` zeros for an array PV
+    that is given no initial value, and keeps it for the life of the PV. It is
+    given the same zeros as one buffer, in the type every later value has."""
+    variable = NDVariable(name="arr", shape=(2, 3), dtype=np.dtype(dtype))
     handler = find_variable_handler(NDVariable)
     assert handler is not None
 
-    native = handler.value_to_native(variable, np.array(values, dtype=dtype))
+    spec = handler.ca_pvspec(variable)
 
-    assert native == expected
+    assert set(spec) == {"count", "type", "value"}
+    initial = spec["value"]
+    assert isinstance(initial, np.ndarray)
+    assert initial.dtype == np.dtype(native_dtype)
+    assert initial.tolist() == [0] * 6
+    assert (
+        initial.dtype == handler.value_to_native(variable, _extremes(np.dtype(dtype), (2, 3))).dtype
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [np.uint8, np.int8, np.int16, np.int32, np.float64],
+    ids=lambda d: np.dtype(d).name,
+)
+def test_nd_value_to_native_converts_nothing_when_the_type_is_the_ca_type(
+    dtype: type[np.generic],
+) -> None:
+    """An array already in its CA type is handed over as it is, without a copy."""
+    variable = NDVariable(name="arr", shape=(2, 3), dtype=np.dtype(dtype))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = _extremes(np.dtype(dtype), (2, 3))
+
+    native = handler.value_to_native(variable, value)
+
+    assert np.shares_memory(native, value)
+
+
+def test_nd_value_to_native_reads_a_strided_array_in_c_order() -> None:
+    """A view that is not contiguous is still handed over as one C-order buffer."""
+    variable = NDVariable(name="arr", shape=(3, 2), dtype=np.dtype(np.uint16))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = np.arange(6, dtype=np.uint16).reshape(2, 3).T
+
+    native = handler.value_to_native(variable, value)
+
+    assert native.flags.c_contiguous
+    assert native.tolist() == [0, 3, 1, 4, 2, 5]
+
+
+def test_nd_value_to_native_does_not_change_the_value_it_is_given() -> None:
+    variable = NDVariable(name="arr", shape=(2, 3), dtype=np.dtype(np.int8))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = _extremes(np.dtype(np.int8), (2, 3))
+    before = value.copy()
+
+    handler.value_to_native(variable, value)
+
+    assert value.dtype == np.int8
+    np.testing.assert_array_equal(value, before)
+
+
+def test_nd_value_to_native_of_a_large_image_stays_within_one_buffer() -> None:
+    """Converting a megapixel 16-bit image allocates its 32-bit buffer and no more.
+
+    The image is 2 MB and its DBR_LONG buffer 4 MB. An object per element
+    takes some 40 MB for the same image, so the bound separates the two by a
+    wide margin without depending on the allocator.
+    """
+    shape = (1000, 1000)
+    variable = NDVariable(name="arr", shape=shape, dtype=np.dtype(np.uint16))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = (np.arange(1_000_000, dtype=np.uint32) % 65536).astype(np.uint16).reshape(shape)
+
+    tracemalloc.start()
+    try:
+        native = handler.value_to_native(variable, value)
+        held, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert native.nbytes == 4_000_000
+    assert held < 1.25 * native.nbytes
+    assert peak < 1.25 * native.nbytes
+
+
+def test_nd_pack_value_does_not_change_or_alias_the_value_it_is_given() -> None:
+    """The packed Value holds its own data: a later change to the model's array
+    does not reach a value already packed."""
+    variable = NDVariable(name="arr", shape=(2, 3), dtype=np.dtype(np.uint16))
+    handler = find_variable_handler(NDVariable)
+    assert handler is not None
+    value = np.arange(6, dtype=np.uint16).reshape(2, 3)
+
+    packed = handler.pack_value(variable, handler.create_type(variable), value)
+    value[0, 0] = 99
+
+    assert packed["value"].tolist() == [0, 1, 2, 3, 4, 5]
 
 
 @pytest.mark.parametrize(

@@ -8,8 +8,10 @@ transport libraries on both ends, so it is asserted here through real clients:
 pyepics for Channel Access and p4p for PVAccess.
 
 One server is started for the module. It serves a read-only array per element
-type, each holding the extremes of its type, so a value that was narrowed,
-wrapped or saturated on the way cannot equal the one the model holds.
+type, as an image and as a waveform of one axis, each holding the extremes of
+its type, so a value that was narrowed, wrapped or saturated on the way cannot
+equal the one the model holds. A further image is large enough that the server
+cannot send it in one frame.
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ os.environ.setdefault("EPICS_CA_ADDR_LIST", "127.0.0.1")
 os.environ.setdefault("EPICS_CA_AUTO_ADDR_LIST", "NO")
 os.environ.setdefault("EPICS_PVA_ADDR_LIST", "127.0.0.1")
 os.environ.setdefault("EPICS_PVA_AUTO_ADDR_LIST", "NO")
+# Room for the large frame below, on the server and on the client.
+os.environ.setdefault("EPICS_CA_MAX_ARRAY_BYTES", "1000000")
 
 # Both transports serve here and the CA client is pyepics, so this module needs
 # the whole dev set. Guarded so an install missing one of them skips this file
@@ -55,6 +59,10 @@ PREFIX = "ARRAYWIRE:"
 # No two axes share a length, so a transposed array cannot pass for the original.
 IMAGE_SHAPE = (2, 3)
 SHAPES = {"1d": (5,), "2d": IMAGE_SHAPE, "3d": (2, 3, 4)}
+# The two forms every element type is served in: an image and a waveform.
+FORMS = {"img": IMAGE_SHAPE, "line": (6,)}
+# A 16-bit frame of 120 kB, 240 kB as the DBR_LONG it is served as.
+FRAME_SHAPE = (200, 300)
 
 # Element type -> the native type its Channel Access channel must report.
 CA_TYPES = {
@@ -76,13 +84,20 @@ CA_TYPES = {
 _MP = multiprocessing.get_context("spawn")
 
 
-def _image(dtype: str) -> np.ndarray:
-    """An IMAGE_SHAPE array of `dtype` holding the extremes of the type."""
+def _image(dtype: str, shape: tuple[int, ...] = IMAGE_SHAPE) -> np.ndarray:
+    """A six-element array of `dtype` and `shape` holding the extremes of the type."""
     dt = np.dtype(dtype)
     if dt.kind == "f":
-        return np.array([[1.5, -2.25, 3.0], [0.0, 1e-3, -1e3]], dtype=dt)
+        return np.array([1.5, -2.25, 3.0, 0.0, 1e-3, -1e3], dtype=dt).reshape(shape)
     info = np.iinfo(dt)
-    return np.array([[info.min, 1, 2], [3, info.max // 2 + 1, info.max]], dtype=dt)
+    flat = [info.min, 1, 2, 3, info.max // 2 + 1, info.max]
+    return np.array(flat, dtype=dt).reshape(shape)
+
+
+def _frame() -> np.ndarray:
+    """A FRAME_SHAPE uint16 image running through the whole range of the type."""
+    size = int(np.prod(FRAME_SHAPE))
+    return (np.arange(size, dtype=np.uint32) * 7 % 65536).astype(np.uint16).reshape(FRAME_SHAPE)
 
 
 def _ramp(shape: tuple[int, ...]) -> np.ndarray:
@@ -90,7 +105,12 @@ def _ramp(shape: tuple[int, ...]) -> np.ndarray:
 
 
 def _values() -> dict[str, np.ndarray]:
-    values = {f"img_{dtype}": _image(dtype) for dtype in CA_TYPES}
+    values = {
+        f"{form}_{dtype}": _image(dtype, shape)
+        for form, shape in FORMS.items()
+        for dtype in CA_TYPES
+    }
+    values["frame"] = _frame()
     values.update({f"ramp_{key}": _ramp(shape) for key, shape in SHAPES.items()})
     return values
 
@@ -181,31 +201,77 @@ def _ca_read(name: str) -> np.ndarray:
     return np.asarray(value)
 
 
+@pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize(("dtype", "ca_type"), CA_TYPES.items(), ids=list(CA_TYPES))
-def test_ca_native_type_follows_dtype(server: None, dtype: str, ca_type: str) -> None:
+def test_ca_native_type_follows_dtype(server: None, dtype: str, ca_type: str, form: str) -> None:
     """The channel's native type is the one of the array's element type."""
-    pv = _ca_channel(f"img_{dtype}")
+    pv = _ca_channel(f"{form}_{dtype}")
 
     assert pv.type == f"time_{ca_type}"
-    assert pv.count == int(np.prod(IMAGE_SHAPE))
+    assert pv.count == 6
 
 
+@pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("dtype", list(CA_TYPES))
-def test_ca_native_read_loses_no_value(server: None, dtype: str) -> None:
+def test_ca_native_read_loses_no_value(server: None, dtype: str, form: str) -> None:
     """A read in the channel's native type returns every element unchanged.
 
     The comparison is by value, across the whole range of the type. The one
     exception is a signed byte: Channel Access's char is unsigned, so it
     travels as its bit pattern and is compared after the cast back.
     """
-    expected = _image(dtype)
+    expected = _image(dtype, FORMS[form])
 
-    got = _ca_read(f"img_{dtype}")
+    got = _ca_read(f"{form}_{dtype}")
     if dtype == "int8":
         got = got.astype(np.uint8).view(np.int8)
 
     assert got.shape == (expected.size,)
     np.testing.assert_array_equal(got, expected.flatten())
+
+
+def test_ca_read_of_a_large_frame_loses_no_value(server: None) -> None:
+    """A frame of many elements arrives whole, in C order, as DBR_LONG."""
+    expected = _frame()
+    pv = _ca_channel("frame")
+
+    got = _ca_read("frame")
+
+    assert pv.type == "time_long"
+    assert pv.count == expected.size
+    assert got.shape == (expected.size,)
+    np.testing.assert_array_equal(got, expected.flatten())
+
+
+def test_ca_monitor_update_delivers_the_array_unchanged(server: None) -> None:
+    """A value posted to a subscribed client is the one a read returns.
+
+    The server builds the update of a post on another path than the answer to
+    a read, so a read alone does not cover it. A write to the reset PV runs a
+    pass, which posts every array again.
+    """
+    expected = _image("uint16")
+    received: list[np.ndarray] = []
+    arrived = threading.Event()
+
+    def on_value(value: Any = None, **_: Any) -> None:
+        received.append(np.asarray(value))
+        arrived.set()
+
+    # The cached channel holds a subscription of its own; the callback is
+    # added to it and removed again, so no second PV shares the channel.
+    pv = _ca_channel("img_uint16")
+    assert pv.auto_monitor
+    index = pv.add_callback(on_value)
+    try:
+        _ca_channel("RESET").put(1, wait=True, timeout=OP_TIMEOUT)
+
+        assert arrived.wait(timeout=OP_TIMEOUT), "the pass posted no update"
+        assert pv.type == "time_long"
+        for value in received:
+            np.testing.assert_array_equal(value, expected.flatten())
+    finally:
+        pv.remove_callback(index)
 
 
 @pytest.mark.parametrize("key", list(SHAPES))
@@ -227,6 +293,16 @@ def test_pva_image_keeps_shape_and_element_type(pva: Context, dtype: str) -> Non
     expected = _image(dtype)
 
     got = pva.get(f"{PREFIX}img_{dtype}", timeout=OP_TIMEOUT)
+
+    assert got.shape == expected.shape
+    assert got.dtype == expected.dtype
+    np.testing.assert_array_equal(np.asarray(got), expected)
+
+
+def test_pva_read_of_a_large_frame_loses_no_value(pva: Context) -> None:
+    expected = _frame()
+
+    got = pva.get(f"{PREFIX}frame", timeout=OP_TIMEOUT)
 
     assert got.shape == expected.shape
     assert got.dtype == expected.dtype
