@@ -352,6 +352,7 @@ distribution retires once the upstream ones are merged and released.
 | Force a Channel Access monitor event per post (`_ca_forced_names`) | pcaspy marks a PV for a monitor event only when its value or alarm changed, so a reading posted again at the same value never reaches a Channel Access monitor, although the same post is delivered on PVAccess. A consumer that counts posts — one sample per shot, a staleness watchdog on a steady reading — sees a constant value as silence. A subclass names the variables whose every post is an event; the default names none, so nothing changes for a runner that does not opt in. |
 | Write the NTNDArray `dimension` field fastest-varying axis first | The dimensions were written in numpy shape order while the value is flattened in C order, so a standard NTNDArray client rebuilt a `(rows, cols)` array as `(cols, rows)`. The specification, and p4p's own wrap and unwrap, list the fastest-varying axis first. |
 | Serve an array on CA in the type of its elements | Every integer array was served as `DBR_LONG` and every float array as `DBR_DOUBLE`, so an 8-bit image cost four bytes per pixel on the wire and a `uint32` value above 2³¹ − 1 was misreported. Each element type now maps to its own CA type where pcaspy has one, and to the type an IOC presents for it where CA has none. |
+| Hand an array to the CA server as one typed numpy buffer | Every pass turned each array into a Python list for pcaspy, which keeps the value it is given: an object per element, so a 1.4-megapixel 16-bit camera frame of 2.9 MB held some 80 MB of the served process. pcaspy also builds a list of `count` zeros as the initial value of an array PV and never releases it. The array is now flattened and cast to the numpy type of its CA type, without a copy where it is already in that type, and the initial value is the same zeros as one buffer of that type. Type, count and values on the wire are unchanged. Serving eight such frames on both transports went from 81 MB to 18 MB of resident memory per frame, and from 73 MB to 12 MB on CA alone; what is left on CA is the model's frame and the server's copy of it as `DBR_LONG`. On PVA one copy of the array per post is saved as well. |
 | Let a subclass narrow the rollback snapshot (`_cycle_snapshot_names`) | Every model pass began by reading the whole settable state, so that a failed pass could be rolled back. On a model with tens of thousands of inputs that read dominates a client write, and a burst of writes holds the run loop for seconds. A subclass that knows its model is restored by the written variables alone names only those; the default still names every settable variable. |
 
 ### Fork-local changes
@@ -423,6 +424,15 @@ no shape), in the native type of its elements where the CA server has one:
 Boolean and 64-bit integer arrays are served as `DBR_LONG`, as before; a
 64-bit value outside the 32-bit range does not survive that. String arrays are
 not served on CA.
+
+The array reaches the CA server as one numpy buffer of that type, flattened in
+C order, and never as a Python list: a list costs an object per element, some
+36 bytes for each pixel of a 16-bit image against the 4 of its `DBR_LONG`
+buffer. An array already in its CA type (`uint8`, `int16`, `int32`, `float64`)
+is not converted at all. A driver set through `ca_driver_cls` therefore
+receives a one-dimensional `numpy.ndarray` in `setParam` for an array variable.
+The CA server keeps a copy of its own of the latest value of every array, in
+the CA type, and makes another for each read or monitor update it sends.
 
 ### `TorchScalarVariable`
 

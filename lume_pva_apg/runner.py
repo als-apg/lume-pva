@@ -33,6 +33,7 @@ except ImportError as exc:
 from lume_pva_apg.epics import epicsAlarmSeverity, epicsAlarmStatus
 from lume_pva_apg.variables import (
     EnumVariableHandler,
+    NDVariableHandler,
     ScalarVariableHandler,
     SimpleScalarHandler,
     VariableHandler,
@@ -845,11 +846,8 @@ class Runner:
             self.providers[f"{prefix}{pv}"] = pvobj
 
         if self.supports_ca:
-            # Generate a default value suitable for pcaspy
-            default_value = handler.default_value(var, flatten=True, native_python=True)
-
             # String arrays are not really supported in channel access. Skip it.
-            if isinstance(default_value, list) and isinstance(default_value[0], str):
+            if isinstance(handler, NDVariableHandler) and not handler.is_served_on_ca(var):
                 return
 
             LOG.debug(f"Creating CA PV: pv={pv}")

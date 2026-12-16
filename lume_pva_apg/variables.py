@@ -110,6 +110,19 @@ _CA_TYPES = {
 }
 
 
+# pcaspy type -> the numpy type an array is handed to pcaspy in. pcaspy takes
+# the wire type of an array from the buffer it is given, not from the type the
+# PV was declared with, so the array has to arrive in exactly the declared one:
+# a uint16 buffer under an "int" PV would be served as a 16-bit integer and
+# read back negative above 32767.
+_CA_DTYPES = {
+    "char": np.dtype(np.uint8),
+    "short": np.dtype(np.int16),
+    "int": np.dtype(np.int32),
+    "float": np.dtype(np.float64),
+}
+
+
 VariableT = TypeVar("VariableT", bound=Variable)
 
 
@@ -497,7 +510,12 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
         if TORCH_AVAILABLE and isinstance(variable, TorchNDVariable):
             value = value.numpy()
 
-        v = Value(type_, {"value": (self._typecode(variable), value.flatten())})
+        # p4p copies the data into the Value, so a view is enough here:
+        # flatten() would make a second copy of the whole array on every post.
+        v = Value(
+            type_,
+            {"value": (self._typecode(variable), np.ascontiguousarray(value).reshape(-1))},
+        )
 
         v["compressedSize"] = value.nbytes
         v["uncompressedSize"] = value.nbytes
@@ -556,14 +574,47 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
 
     def value_to_native(
         self, variable: NDVariable | TorchNDVariable, value: ndarray | torch.Tensor
-    ) -> list:
-        native = value.flatten().tolist()
-        ca_type = _CA_TYPES.get(self._typecode(variable))
-        if ca_type == "char":
+    ) -> ndarray:
+        """
+        Returns the array as pcaspy serves it: flattened in C order, in the
+        numpy type of the PV's Channel Access type.
+
+        The result is one typed buffer, never a list. A list costs a Python
+        object per element, some 36 bytes for each 16-bit pixel of an image,
+        and pcaspy keeps the value it is given until the next one arrives.
+
+        Nothing is converted where the array is already in its CA type: the
+        result is then a view of `value`, and it is a new array otherwise.
+        pcaspy copies what ``setParam`` is handed, so the view does not
+        outlive the call; a caller that keeps the result must not rely on it
+        staying apart from the model's array.
+
+        Parameters
+        ----------
+        variable : NDVariable | TorchNDVariable
+            The variable the value belongs to
+        value : ndarray | torch.Tensor
+            The value to convert
+
+        Returns
+        -------
+        ndarray :
+            One-dimensional and C-contiguous, of the type `ca_pvspec` declares
+        """
+        typecode = self._typecode(variable)
+        if typecode == "stringValue":
+            raise TypeError(f"Invalid type code {variable.dtype}. Cannot support string arrays.")
+        dtype = _CA_DTYPES[_CA_TYPES.get(typecode, "int")]
+
+        if TORCH_AVAILABLE and isinstance(value, torch.Tensor):
+            value = value.detach().cpu().numpy()
+        flat = np.ascontiguousarray(value).reshape(-1)
+
+        if flat.dtype == np.int8 and dtype == np.uint8:
             # A CA char is an unsigned byte, so a signed one is handed over as
             # its bit pattern; a client casts it back to int8 without loss.
-            return [v & 0xFF for v in native]
-        return native
+            return flat.view(np.uint8)
+        return flat.astype(dtype, copy=False)
 
     def native_to_value(
         self, variable: NDVariable | TorchNDVariable, value: list
@@ -575,13 +626,25 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
         else:
             raise NotImplementedError()
 
+    def is_served_on_ca(self, variable: NDVariable | TorchNDVariable) -> bool:
+        """Whether Channel Access can carry the variable: every array but one of strings."""
+        return self._typecode(variable) != "stringValue"
+
     def ca_pvspec(self, variable: NDVariable | TorchNDVariable) -> dict:
         tc = self._typecode(variable)
         if tc in ["stringValue"]:
             raise TypeError(f"Invalid type code {variable.dtype}. Cannot support string arrays.")
+        count = reduce(operator.mul, variable.shape)
+        ca_type = _CA_TYPES.get(tc, "int")
         return {
-            "count": reduce(operator.mul, variable.shape),
-            "type": _CA_TYPES.get(tc, "int"),
+            "count": count,
+            "type": ca_type,
+            # What the PV holds until the first value is posted. Without it
+            # pcaspy builds a Python list of `count` zeros and keeps it for
+            # the life of the PV, eight bytes per element whatever the element
+            # type. The same zeros as one typed buffer cost no memory until
+            # they are read.
+            "value": np.zeros(count, dtype=_CA_DTYPES[ca_type]),
         }
 
 

@@ -1777,6 +1777,51 @@ def test_add_pv_puts_a_configured_precision_in_the_ca_pvspec(
     assert runner.pvdb["X_PV"].get("prec") == expected
 
 
+def _ca_only_array_stub(var: Variable) -> Runner:
+    runner = _meta_stub(var)
+    runner.supports_pva = False
+    runner.supports_ca = True
+    runner.pvdb = {}
+    runner.ca_pvs = {}
+    return runner
+
+
+def test_add_pv_gives_an_array_a_typed_buffer_as_its_initial_ca_value() -> None:
+    """The spec the server is created from carries the handler's initial value:
+    one buffer in the PV's CA type, not a list the server builds for itself."""
+    default = np.array([[0, 1, 40000], [3, 4, 65535]], dtype=np.uint16)
+    var = NDVariable(name="x", shape=(2, 3), dtype=np.uint16, default_value=default)
+    runner = _ca_only_array_stub(var)
+
+    runner._add_pv("X_PV", var, ro=True, prefix="", handler=runner.pv_handlers["x"])
+
+    spec = runner.pvdb["X_PV"]
+    assert (spec["type"], spec["count"]) == ("int", 6)
+    assert isinstance(spec["value"], np.ndarray)
+    assert spec["value"].dtype == np.int32
+    assert spec["value"].shape == (6,)
+    assert runner.ca_pvs == {"x": "X_PV"}
+
+
+def test_add_pv_serves_no_string_array_over_ca() -> None:
+    var = NDVariable(name="x", shape=(2,), dtype=np.str_)
+    runner = _ca_only_array_stub(var)
+
+    runner._add_pv("X_PV", var, ro=True, prefix="", handler=runner.pv_handlers["x"])
+
+    assert runner.pvdb == {}
+    assert runner.ca_pvs == {}
+
+
+def test_add_pv_gives_a_scalar_no_initial_ca_value() -> None:
+    var = ScalarVariable(name="x", default_value=2.0)
+    runner = _ca_only_array_stub(var)
+
+    runner._add_pv("X_PV", var, ro=True, prefix="", handler=runner.pv_handlers["x"])
+
+    assert "value" not in runner.pvdb["X_PV"]
+
+
 # --------------------------------------------------------------------------
 # undefined (UDF) alarm overlay
 # --------------------------------------------------------------------------
