@@ -2624,3 +2624,74 @@ def test_update_pvs_visits_a_pv_marked_again_after_its_own_update(
     marking_driver.updatePVs()
 
     assert marking_driver.updated == ["c", "c"]
+
+
+# --------------------------------------------------------------------------
+# One Type per structure, whatever the number of variables
+# --------------------------------------------------------------------------
+
+
+class _IdleCaServer:
+    """Stands in for the pcaspy server: takes the database and serves nothing."""
+
+    def createPV(self, prefix: str, pvdb: dict) -> None:
+        pass
+
+    def process(self, delay: float) -> None:
+        time.sleep(delay)
+
+
+@pytest.mark.parametrize("protocol", [["pva"], ["ca"], ["ca", "pva"]], ids=["pva", "ca", "both"])
+def test_a_runner_holds_one_type_per_structure(
+    monkeypatch: pytest.MonkeyPatch, protocol: list[str]
+) -> None:
+    """Forty variables of five kinds are served with six types: one per kind,
+    and one more for the floats that carry a precision. Each variable still
+    packs its own unit, limits, digits and choices."""
+    import p4p.server
+    import pcaspy
+
+    monkeypatch.setattr(p4p.server, "Server", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pcaspy, "SimpleServer", _IdleCaServer)
+    monkeypatch.setattr(Runner, "ca_driver_cls", staticmethod(lambda runner: None))
+    monkeypatch.setenv("EPICS_CA_MAX_ARRAY_BYTES", "80000000")
+    variables: dict[str, Variable] = {}
+    for i in range(8):
+        variables[f"f{i}"] = ScalarVariable(
+            name=f"f{i}", value_range=(-1.0 - i, 1.0 + i), unit=f"u{i}", default_value=0.5
+        )
+        variables[f"i{i}"] = IntVariable(name=f"i{i}", unit=f"n{i}", default_value=i)
+        variables[f"b{i}"] = BoolVariable(name=f"b{i}", default_value=bool(i % 2))
+        variables[f"s{i}"] = StrVariable(name=f"s{i}", default_value=f"text {i}")
+        variables[f"e{i}"] = EnumVariable(
+            name=f"e{i}", options=["OFF", f"ON{i}"], default_value=f"ON{i}"
+        )
+    stub = StubModel(variables)
+    config = Runner.generate_config(stub)
+    config.update(protocol=protocol, control_pvs=False)
+    for i in range(0, 8, 2):
+        config["variables"][f"f{i}"]["precision"] = i
+
+    runner = Runner(model=stub, config=config)
+
+    types = {name: runner.types[name] for name in variables}
+    assert len({id(t) for t in types.values()}) == 6
+    for kind in "ibse":
+        assert len({id(types[f"{kind}{i}"]) for i in range(8)}) == 1
+    assert len({id(types[f"f{i}"]) for i in range(0, 8, 2)}) == 1
+    assert len({id(types[f"f{i}"]) for i in range(1, 8, 2)}) == 1
+    assert types["f0"] is not types["f1"]
+
+    for i in range(8):
+        packed = runner._generate_value(f"f{i}", None)
+        assert packed["display.units"] == f"u{i}"
+        assert (packed["display.limitLow"], packed["display.limitHigh"]) == (-1.0 - i, 1.0 + i)
+        assert (packed["control.limitLow"], packed["control.limitHigh"]) == (-1.0 - i, 1.0 + i)
+        if i % 2 == 0:
+            assert packed["display.precision"] == i
+        else:
+            assert "precision" not in packed["display"]
+        assert runner._generate_value(f"i{i}", None)["display.units"] == f"n{i}"
+        assert runner._generate_value(f"s{i}", None)["value"] == f"text {i}"
+        enum = runner._generate_value(f"e{i}", None)
+        assert list(enum["value.choices"]) == ["OFF", f"ON{i}"]

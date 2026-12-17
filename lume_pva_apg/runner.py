@@ -598,7 +598,11 @@ class Runner:
             # its warn-and-skip, whatever its entry carries.
             self._pv_meta[var.name] = _resolve_pv_meta(c["name"], c, var, handler)
 
-            # Cache handler and type for later
+            # Cache handler and type for later. The type is one object per
+            # structure, shared by every variable served with it, so this
+            # table costs a reference per variable whatever is served. It is
+            # filled without PVA as well: _pack_value reads it, and a subclass
+            # may pack a value on any protocol.
             self.pv_handlers[var.name] = handler
             self.types[var.name] = handler.create_type(var, **self._precision_kwargs(var.name))
 
