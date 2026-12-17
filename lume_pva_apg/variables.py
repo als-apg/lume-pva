@@ -156,9 +156,16 @@ _CA_DTYPES = {
 
 
 @cache
+def _build_scalar_type(code: str, control: bool, form: bool) -> Type:
+    return NTScalar.buildType(code, control=control, display=True, form=form)
+
+
 def _scalar_type(code: str, *, control: bool = False, form: bool = False) -> Type:
     """The NTScalar type with a value of ``code`` and a display block."""
-    return NTScalar.buildType(code, control=control, display=True, form=form)
+    # The cache keys on how it is called, not on what the arguments come to:
+    # a default left out and the same value passed are two entries. Every
+    # argument is therefore passed on, in one form.
+    return _build_scalar_type(code, bool(control), bool(form))
 
 
 @cache
@@ -168,8 +175,7 @@ def _enum_type() -> Type:
 
 
 @cache
-def _array_type(*, of_strings: bool = False) -> Type:
-    """The NTNDArray type, or its extension whose value union holds strings."""
+def _build_array_type(of_strings: bool) -> Type:
     base = NTNDArray.buildType()
     if not of_strings:
         return base
@@ -179,6 +185,11 @@ def _array_type(*, of_strings: bool = False) -> Type:
         ("value", ("U", None, [("stringValue", "as")])),
     ]
     return Type(extras, base=base)
+
+
+def _array_type(*, of_strings: bool = False) -> Type:
+    """The NTNDArray type, or its extension whose value union holds strings."""
+    return _build_array_type(bool(of_strings))
 
 
 VariableT = TypeVar("VariableT", bound=Variable)

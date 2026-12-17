@@ -1618,6 +1618,17 @@ def test_variables_of_one_structure_share_one_type(
     assert _create_type(first, **first_kwargs) is _create_type(second, **second_kwargs)
 
 
+def test_a_shared_type_does_not_depend_on_how_it_is_asked_for() -> None:
+    """A default left out and the same value passed name the same structure."""
+    from lume_pva_apg.variables import _array_type, _scalar_type
+
+    assert _scalar_type("d", control=True) is _scalar_type("d", control=True, form=False)
+    assert _scalar_type("s") is _scalar_type("s", control=False, form=False)
+    assert _scalar_type("d", control=True) is not _scalar_type("d", control=True, form=True)
+    assert _array_type() is _array_type(of_strings=False)
+    assert _array_type() is not _array_type(of_strings=True)
+
+
 # One variable of every structure the handlers serve, with the type the
 # handler built for it before types were shared.
 _STRUCTURES = {
