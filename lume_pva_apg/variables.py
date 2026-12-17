@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import operator
 from abc import ABC, abstractmethod
-from functools import reduce
+from functools import cache, reduce
 from typing import Any, Generic, TypeVar
 
 import numpy as np
@@ -123,6 +123,64 @@ _CA_DTYPES = {
 }
 
 
+# One Type per structure, shared by every variable that is served with it.
+#
+# A Type is the description of a structure: its fields, their type codes and
+# its id. It holds no value. Building one allocates that description anew,
+# about 10 kB for an NTScalar, so a Type per variable is most of what a served
+# scalar costs, and a server of many channels pays it once per channel although
+# it serves a handful of structures. The builders below are therefore cached on
+# their arguments, and the arguments are everything the structure depends on:
+#
+# * the type code of the value field;
+# * which optional blocks are present: ``display``, ``control``, and ``form``,
+#   which replaces ``display.format`` by ``display.form`` and
+#   ``display.precision``;
+# * for an array, only whether its elements are strings. The value of an
+#   NTNDArray is a union of every numeric element type, so the element type and
+#   the shape of an array are values, not structure.
+#
+# What a variable says beyond that is a value and is written into each Value
+# when it is packed: limits, unit, description, the number of digits, the
+# choices of an enum, the dimensions of an array.
+#
+# Sharing is safe because nothing can change a Type once it is built. It
+# exposes no method that modifies it, and ``Value(type_)`` does not write into
+# it: the Value gets storage of its own and only refers to the description,
+# which the underlying library holds as a constant behind a reference-counted
+# pointer. Values of one Type, held by any number of PVs and posted from any
+# thread, therefore share nothing they can write to.
+#
+# The cache is never emptied. It holds one entry per distinct structure, which
+# the handlers below limit to a few.
+
+
+@cache
+def _scalar_type(code: str, *, control: bool = False, form: bool = False) -> Type:
+    """The NTScalar type with a value of ``code`` and a display block."""
+    return NTScalar.buildType(code, control=control, display=True, form=form)
+
+
+@cache
+def _enum_type() -> Type:
+    """The NTEnum type with a display block."""
+    return NTEnum.buildType(display=True)
+
+
+@cache
+def _array_type(*, of_strings: bool = False) -> Type:
+    """The NTNDArray type, or its extension whose value union holds strings."""
+    base = NTNDArray.buildType()
+    if not of_strings:
+        return base
+    # NTNDArray (per the NT spec) does not support string[] as a value type.
+    # We deviate from the standard a bit here.
+    extras = [
+        ("value", ("U", None, [("stringValue", "as")])),
+    ]
+    return Type(extras, base=base)
+
+
 VariableT = TypeVar("VariableT", bound=Variable)
 
 
@@ -136,6 +194,11 @@ class VariableHandler(ABC, Generic[VariableT]):
         """
         Creates p4p Type describing the Variable
 
+        A Type describes structure only, and the handlers of this module return
+        one object for every variable of the same structure. A handler that
+        builds a Type of its own should do the same: built per variable, the
+        Type is most of the memory a served scalar takes.
+
         Parameters
         ----------
         variable : Variable
@@ -144,7 +207,8 @@ class VariableHandler(ABC, Generic[VariableT]):
         Returns
         -------
         Type :
-            A p4p type describing the variable's value and other properties
+            A p4p type describing the variable's value and other properties.
+            Shared between variables, and never to be modified.
         """
         raise NotImplementedError()
 
@@ -352,16 +416,18 @@ class ScalarVariableHandler(VariableHandler[ScalarVariable | IntVariable]):
             so its display block carries ``precision`` (and ``form``, in place of
             ``format``); the runner writes the value at pack time. ``None`` builds
             exactly the precision-less type. Validation lives in the runner.
+            Only its presence decides the type; the number is a value.
 
         Returns
         -------
         Type
+            The same object for every variable of one value type that agrees
+            on whether a precision is given.
         """
         # IntVariable subclasses ScalarVariable, so it has to be tested first.
-        return NTScalar.buildType(
+        return _scalar_type(
             "i" if isinstance(variable, IntVariable) else "d",
             control=True,
-            display=True,
             form=precision is not None,
         )
 
@@ -486,14 +552,9 @@ class NDVariableHandler(VariableHandler[NDVariable | TorchNDVariable]):
             return False
 
     def create_type(self, variable: NDVariable | TorchNDVariable) -> Type:
-        # NTNDArray (per the NT spec) does not support string[] as a value type. We'll deviate from the standard a bit here
-        if variable.dtype in [np.str_, np.dtypes.StringDType()]:
-            extras = [
-                ("value", ("U", None, [("stringValue", "as")])),
-            ]
-            return Type(extras, base=NTNDArray.buildType())
-        else:
-            return NTNDArray.buildType()
+        # One type for every numeric array and one for every array of strings:
+        # element type and shape are written into the Value, see _array_type.
+        return _array_type(of_strings=variable.dtype in [np.str_, np.dtypes.StringDType()])
 
     def pack_value(
         self,
@@ -656,7 +717,7 @@ if TORCH_AVAILABLE:
         TorchScalarType = torch.Tensor | float | int
 
         def create_type(self, variable: TorchScalarVariable) -> Type:
-            return NTScalar.buildType("d", control=True, display=True)
+            return _scalar_type("d", control=True)
 
         def pack_value(
             self,
@@ -695,7 +756,7 @@ class SimpleScalarHandler(VariableHandler[StrVariable | BoolVariable]):
     """Handler for StrVariable, BoolVariable"""
 
     def create_type(self, variable: StrVariable | BoolVariable):
-        return NTScalar.buildType("s" if isinstance(variable, StrVariable) else "?", display=True)
+        return _scalar_type("s" if isinstance(variable, StrVariable) else "?")
 
     def pack_value(
         self,
@@ -754,7 +815,7 @@ class EnumVariableHandler(VariableHandler):
     """Handler for EnumVariable"""
 
     def create_type(self, variable: EnumVariable) -> Type:
-        return NTEnum.buildType(display=True)
+        return _enum_type()
 
     def pack_value(self, variable: EnumVariable, type_: Type, value: int | str | None) -> Value:
         if value is None:

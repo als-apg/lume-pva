@@ -13,6 +13,7 @@ extra.
 
 from __future__ import annotations
 
+import sys
 import tracemalloc
 from collections.abc import Callable
 from typing import Any
@@ -1517,3 +1518,267 @@ def test_torch_scalar_handler_takes_no_precision_keyword() -> None:
         handler.create_type(variable, precision=3)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         handler.ca_pvspec(variable, precision=3)  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
+# One Type per structure
+# ---------------------------------------------------------------------------
+#
+# A Type describes structure and holds no value, and building one allocates
+# its description anew: about 10 kB for an NTScalar. The handlers therefore
+# return one object for every variable of the same structure. What decides
+# the structure is the kind of the variable and, for a float, whether a
+# precision is configured; everything else a variable says is a value.
+
+
+def _create_type(variable: Variable, **kwargs: Any) -> Type:
+    handler = find_variable_handler(type(variable))
+    assert handler is not None
+    return handler.create_type(variable, **kwargs)
+
+
+# Two variables of one structure that differ in everything a variable can
+# differ in without changing it.
+_SAME_STRUCTURE = [
+    pytest.param(
+        ScalarVariable(name="a", value_range=(-10.0, 10.0), unit="mm", default_value=1.5),
+        {},
+        ScalarVariable(name="b", unit="A", read_only=True),
+        {},
+        id="float",
+    ),
+    pytest.param(
+        ScalarVariable(name="a", unit="mm"),
+        {"precision": 2},
+        ScalarVariable(name="b", value_range=(0.0, 1.0)),
+        {"precision": 7},
+        id="float-with-precision",
+    ),
+    pytest.param(
+        IntVariable(name="a", value_range=(0, 7), unit="counts"),
+        {},
+        IntVariable(name="b", default_value=-5),
+        {},
+        id="int",
+    ),
+    pytest.param(
+        BoolVariable(name="a", default_value=True), {}, BoolVariable(name="b"), {}, id="bool"
+    ),
+    pytest.param(
+        StrVariable(name="a", default_value="hello"), {}, StrVariable(name="b"), {}, id="str"
+    ),
+    pytest.param(
+        EnumVariable(name="a", options=["OFF", "ON", "STANDBY"]),
+        {},
+        EnumVariable(name="b", options=["OPEN", "CLOSED"]),
+        {},
+        id="enum-other-choices",
+    ),
+    pytest.param(
+        NDVariable(name="a", shape=(4,), dtype=np.float64),
+        {},
+        NDVariable(name="b", shape=(2, 3), dtype=np.uint16),
+        {},
+        id="array-other-element-type-and-shape",
+    ),
+    pytest.param(
+        NDVariable(name="a", shape=(3,), dtype=np.str_),
+        {},
+        NDVariable(name="b", shape=(2, 2), dtype=np.dtypes.StringDType()),
+        {},
+        id="string-array",
+    ),
+    *_torch_cases(
+        lambda: [
+            pytest.param(
+                TorchScalarVariable(name="a", unit="mm"),
+                {},
+                ScalarVariable(name="b"),
+                {},
+                id="torch-scalar-and-float",
+            ),
+            pytest.param(
+                TorchNDVariable(name="a", shape=(2, 2), dtype=torch.float32),
+                {},
+                NDVariable(name="b", shape=(5,), dtype=np.int8),
+                {},
+                id="torch-array-and-array",
+            ),
+        ]
+    ),
+]
+
+
+@pytest.mark.parametrize(("first", "first_kwargs", "second", "second_kwargs"), _SAME_STRUCTURE)
+def test_variables_of_one_structure_share_one_type(
+    first: Variable, first_kwargs: dict, second: Variable, second_kwargs: dict
+) -> None:
+    """Limits, unit, default, choices, element type, shape and the number of
+    digits are values: variables that differ only in them get the same Type."""
+    assert _create_type(first, **first_kwargs) is _create_type(second, **second_kwargs)
+
+
+# One variable of every structure the handlers serve, with the type the
+# handler built for it before types were shared.
+_STRUCTURES = {
+    "float": (
+        ScalarVariable(name="x"),
+        {},
+        lambda: NTScalar.buildType("d", control=True, display=True),
+    ),
+    "float-with-precision": (
+        ScalarVariable(name="x"),
+        {"precision": 3},
+        lambda: NTScalar.buildType("d", control=True, display=True, form=True),
+    ),
+    "int": (
+        IntVariable(name="i"),
+        {},
+        lambda: NTScalar.buildType("i", control=True, display=True),
+    ),
+    "bool": (BoolVariable(name="b"), {}, lambda: NTScalar.buildType("?", display=True)),
+    "str": (StrVariable(name="s"), {}, lambda: NTScalar.buildType("s", display=True)),
+    "enum": (
+        EnumVariable(name="e", options=["A", "B"]),
+        {},
+        lambda: NTEnum.buildType(display=True),
+    ),
+    "array": (
+        NDVariable(name="n", shape=(2, 3), dtype=np.float64),
+        {},
+        lambda: NTNDArray.buildType(),
+    ),
+    "string-array": (
+        NDVariable(name="n", shape=(3,), dtype=np.str_),
+        {},
+        lambda: Type([("value", ("U", None, [("stringValue", "as")]))], base=NTNDArray.buildType()),
+    ),
+}
+
+
+def test_variables_of_different_structure_do_not_share_a_type() -> None:
+    """Every structure has a Type of its own, and no two describe the same fields."""
+    types = {key: _create_type(var, **kwargs) for key, (var, kwargs, _) in _STRUCTURES.items()}
+
+    keys = list(types)
+    for i, one in enumerate(keys):
+        for other in keys[i + 1 :]:
+            assert types[one] is not types[other], f"{one} and {other} share a Type"
+            assert types[one].aspy() != types[other].aspy(), f"{one} and {other} are equal"
+
+
+@pytest.mark.parametrize("key", list(_STRUCTURES))
+def test_a_shared_type_is_the_type_built_per_variable(key: str) -> None:
+    """Sharing changes how many Types exist, not what one is: fields, type
+    codes and id are those of a Type built for the variable alone."""
+    variable, kwargs, build = _STRUCTURES[key]
+
+    shared = _create_type(variable, **kwargs)
+    own = build()
+
+    assert shared.aspy() == own.aspy()
+    assert shared.getID() == own.getID()
+
+
+def test_values_of_a_shared_type_keep_their_own_metadata() -> None:
+    """A Value has storage of its own: two variables packed with one Type each
+    report their own limits and unit, and neither is written into the Type."""
+    handler = ScalarVariableHandler()
+    wide = ScalarVariable(name="wide", value_range=(-10.0, 10.0), unit="mm")
+    narrow = ScalarVariable(name="narrow", value_range=(0.0, 1.0), unit="A")
+    type_ = handler.create_type(wide)
+    assert type_ is handler.create_type(narrow)
+    before = type_.aspy()
+
+    first = handler.pack_value(wide, type_, 2.5)
+    second = handler.pack_value(narrow, type_, 0.5)
+    second["value"] = 0.75
+
+    assert first["value"] == 2.5
+    assert (first["display.limitLow"], first["display.limitHigh"]) == (-10.0, 10.0)
+    assert (first["control.limitLow"], first["control.limitHigh"]) == (-10.0, 10.0)
+    assert first["display.units"] == "mm"
+    assert second["value"] == 0.75
+    assert (second["display.limitLow"], second["display.limitHigh"]) == (0.0, 1.0)
+    assert second["display.units"] == "A"
+    # A Value made from the Type afterwards starts empty, not from either.
+    assert Value(type_)["display.units"] == ""
+    assert type_.aspy() == before
+
+
+def test_enums_of_a_shared_type_keep_their_own_choices() -> None:
+    """The choices of an enum are a value, so two enums of one Type differ in them."""
+    handler = EnumVariableHandler()
+    state = EnumVariable(name="state", options=["OFF", "ON", "STANDBY"])
+    valve = EnumVariable(name="valve", options=["OPEN", "CLOSED"])
+    type_ = handler.create_type(state)
+    assert type_ is handler.create_type(valve)
+
+    first = handler.pack_value(state, type_, "STANDBY")
+    second = handler.pack_value(valve, type_, "CLOSED")
+
+    assert list(first["value.choices"]) == ["OFF", "ON", "STANDBY"]
+    assert first["value.index"] == 2
+    assert list(second["value.choices"]) == ["OPEN", "CLOSED"]
+    assert second["value.index"] == 1
+    assert list(Value(type_)["value.choices"]) == []
+
+
+def test_arrays_of_a_shared_type_keep_their_own_element_type_and_shape() -> None:
+    """Element type and dimensions of an array are values of the one array Type."""
+    handler = NDVariableHandler()
+    image = NDVariable(name="image", shape=(2, 3), dtype=np.uint16)
+    line = NDVariable(name="line", shape=(4,), dtype=np.float64)
+    type_ = handler.create_type(image)
+    assert type_ is handler.create_type(line)
+
+    first = handler.pack_value(image, type_, np.arange(6, dtype=np.uint16).reshape(2, 3))
+    second = handler.pack_value(line, type_, np.array([1.5, -2.5, 0.0, 4.0]))
+
+    assert first["value"].dtype == np.uint16
+    assert [d["size"] for d in first["dimension"]] == [3, 2]
+    assert second["value"].dtype == np.float64
+    assert [d["size"] for d in second["dimension"]] == [4]
+    np.testing.assert_array_equal(handler.unpack_value(image, first), np.arange(6).reshape(2, 3))
+    np.testing.assert_array_equal(handler.unpack_value(line, second), [1.5, -2.5, 0.0, 4.0])
+
+
+def _resident_kb() -> int:
+    """Resident memory of this process, from the kernel. Linux only."""
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    raise RuntimeError("no VmRSS in /proc/self/status")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/status")
+def test_the_types_of_many_variables_take_no_memory_per_variable() -> None:
+    """The types of 20,000 variables are the types of a handful of structures.
+
+    A Type is allocated outside the interpreter, so its cost shows in the
+    resident memory of the process and in no Python-level count. Built per
+    variable, the types below take some 180 MB; the bound allows a twentieth
+    of that, which is far above what the list of references and an unrelated
+    allocation can add.
+    """
+    variables: list[Variable] = []
+    for i in range(4000):
+        variables += [
+            ScalarVariable(name=f"f{i}", value_range=(0.0, float(i + 1)), unit="mm"),
+            IntVariable(name=f"i{i}"),
+            BoolVariable(name=f"b{i}"),
+            StrVariable(name=f"s{i}"),
+            EnumVariable(name=f"e{i}", options=["OFF", f"ON{i}"]),
+        ]
+    handlers = [find_variable_handler(type(v)) for v in variables[:5]] * 4000
+    # Every structure is built once before the measurement starts.
+    for handler, variable in zip(handlers[:5], variables[:5], strict=True):
+        handler.create_type(variable)
+
+    before = _resident_kb()
+    types = [h.create_type(v) for h, v in zip(handlers, variables, strict=True)]
+    grown = _resident_kb() - before
+
+    assert len({id(t) for t in types}) == 5
+    assert grown < 9000, f"the types of {len(types)} variables took {grown} kB"
